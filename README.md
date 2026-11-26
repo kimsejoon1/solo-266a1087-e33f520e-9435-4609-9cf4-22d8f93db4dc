@@ -135,7 +135,7 @@ curl -F "layers=@layer1.tar" -F "layers=@layer2.tar" \
 curl -F "layers=@layer3.tar" \
   http://localhost:8000/sessions/$SID/layers
 
-# 3) 指定目录下载
+# 3) 指定目录下载（边读边发，不在磁盘/内存生成临时整包）
 curl -o nginx.tar \
   "http://localhost:8000/sessions/$SID/download?path=/etc/nginx"
 
@@ -149,6 +149,44 @@ curl -X DELETE http://localhost:8000/sessions/$SID
 
 相关别名：`POST /api/sessions`、`POST /upload`、`POST /layers`、
 `POST /sessions/{id}/upload`、`GET /sessions/{id}/extract|tar` 等。
+
+### 3.1 断点续传（`GET /sessions/{sid}/download`）
+
+下载接口**不会先打包成临时整包**：服务只扫描各层的 tar 元数据，把导出结果
+规划成一串不可变的“段”（tar 头/填充是固定字节，普通文件体是对层 tar 内
+偏移的懒引用），随后按段直接从层文件边读边发，输出始终是未压缩 tar，且
+字节与一次性打包结果完全一致。
+
+- 普通 `GET` 返回 `200`，带 `Accept-Ranges: bytes`、`Content-Length`、
+  `ETag` 与 `Last-Modified`，整包流式发送。
+- 断线后用**单段** `Range: bytes=START-END`（或 `bytes=START-`、
+  `bytes=-N`）续传：
+  - 区间可满足时返回 `206 Partial Content`，带
+    `Content-Range: bytes START-END/TOTAL` 与对应字节；
+  - 区间无法满足（起点超过包尾）时返回 `416`，带
+    `Content-Range: bytes */TOTAL`；
+  - 多段 Range 或非 `bytes` 单位不报错，回退为完整 `200`。
+- 续传只读取区间覆盖到的文件正文字节（一次 `seek` + 窗口读取），tar 头、
+  填充等固定段直接在内存切片，无关文件的字节不会被读出。
+- `ETag` 是对“同一层栈 + 同一目标目录 + 同一 layout + 全部输出字节内容”
+  的稳定哈希：相同输入多次请求 ETag 不变；成功追加层（层文件数量/大小/
+  mtime 变化）、换目录或换 layout 后 ETag 改变。
+- 携带 `If-Range: <ETag>` 时：与当前 ETag 一致才按 Range 回 `206`；
+  不一致（例如追加过层）则忽略 Range，回 `200` 并返回当前完整包。
+
+```bash
+# 断点后自动续传（curl 只从已下载的位置继续）
+curl -C - -o nginx.tar \
+  "http://localhost:8000/sessions/$SID/download?path=/etc/nginx"
+
+# 手动取最后 1 MiB
+curl -H "Range: bytes=-1048576" -o tail.bin \
+  "http://localhost:8000/sessions/$SID/download?path=/etc/nginx"
+```
+
+> 需要 gzip 时仍可走 `POST /extract`（`compress=gzip`）或
+> `GET /sessions/{sid}/extract` 的旧路径；gzip 流不支持字节级续传，会
+> 使用临时文件方式输出。
 
 如果不带任何会话标识直接反复调用 `POST /upload` / `POST /layers`，层会
 按顺序累积到共享的 `default` 栈，随后可直接 `POST /extract`（只带 `path`，
@@ -193,6 +231,12 @@ python -m app.cli \
      满足“包能独立解开”。
 7. 只导出目标目录子树；无关条目的字节不会被读出或写出，更不会落到
    服务器磁盘的原始路径上。
+8. 导出先构建 `TarPlan`（`app/engine.py`）：每个 tar 头/填充是固定字节
+   段，每个普通文件体是引用 `Blob` 的数据段，整包字节等于各段按序拼接
+   （含与 `tarfile` 一致的两个结束零块与 10240 字节记录填充）。
+   `GET /sessions/{sid}/download` 因此不需要临时整包：完整下载流式拼接
+   各段，Range 续传只对与区间相交的数据段做窗口读取；ETag 由段内容
+   指纹（含 `Blob` 稳定标识、目标目录与 layout）计算得到。
 
 ---
 
@@ -205,7 +249,10 @@ python -m pytest -q
 
 测试覆盖：多层覆盖、三种包内路径风格、white-out 文件/递归目录删除、
 opaque（含同层不同成员顺序）、硬链接关系、覆盖后的内容快照、包外目标
-内联字节、输出 tar 真实解包后的 inode 硬链接、404，以及 HTTP/会话流程。
+内联字节、输出 tar 真实解包后的 inode 硬链接、404，以及 HTTP/会话流程；
+`tests/test_download_stream.py` 另覆盖流式整包与 Range 续传（206/
+Content-Range/416）、If-Range 回退、ETag 稳定性与追加层更新、续传只读
+区间字节、以及无临时整包落盘。
 
 ## 目录结构
 

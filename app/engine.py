@@ -20,12 +20,13 @@ currently being processed always survive, regardless of tar member order.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
 
 WHITEOUT_PREFIX = ".wh."
 OPAQUE_BASENAME = ".wh..wh..opq"
@@ -172,6 +173,22 @@ class Blob:
     offset: Optional[int] = None
     spool_path: Optional[str] = None
 
+    def stable_id(self) -> str:
+        """Deterministic identifier of the referenced immutable bytes."""
+        if self.data is not None:
+            return "data:" + hashlib.sha256(self.data).hexdigest()
+        if self.spool_path is not None:
+            h = hashlib.sha256()
+            with open(self.spool_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return "spool:" + h.hexdigest()
+        loc = self.offset or 0
+        return f"layer:{Path(self.layer_path or '').name}:{loc}:{self.size}"
+
     def open_reader(self) -> BinaryIO:
         if self.data is not None:
             return io.BytesIO(self.data)
@@ -182,6 +199,28 @@ class Blob:
         if self.offset:
             raw.seek(self.offset)
         return _LimitedReader(raw, self.size)
+
+    def read_range(self, start: int, end_exclusive: int) -> bytes:
+        """Read ``[start, end_exclusive)`` out of the blob only.
+
+        For lazy layer references the underlying file is opened once, seeked
+        straight to the requested window and exactly that many bytes are read,
+        so a ranged tar download never touches unrelated member bytes.
+        """
+        start = max(0, int(start))
+        end_exclusive = min(self.size, int(end_exclusive))
+        if start >= end_exclusive:
+            return b""
+        length = end_exclusive - start
+        if self.data is not None:
+            return self.data[start:end_exclusive]
+        if self.spool_path is not None:
+            with open(self.spool_path, "rb") as fh:
+                fh.seek(start)
+                return fh.read(length)
+        with open(self.layer_path or "", "rb") as fh:
+            fh.seek((self.offset or 0) + start)
+            return fh.read(length)
 
     def read_bytes(self) -> bytes:
         reader = self.open_reader()
@@ -684,6 +723,126 @@ def _tarinfo_from_entry(arcname: str, entry: Entry) -> tarfile.TarInfo:
     return ti
 
 
+# ---------------------------------------------------------------------------
+# Pre-planned, range-able tar export
+# ---------------------------------------------------------------------------
+#
+# A directory export is first turned into an ordered list of immutable
+# :class:`Segment` objects.  A segment is either a fixed header/padding byte
+# string or a (possibly windowed) read out of a :class:`Blob`.  The complete
+# tar bytes -- including the tarfile-compatible end-of-archive padding -- are
+# simply the concatenation of every segment, so any single byte range can be
+# served by intersecting the range with the segment list.  Only the blob
+# windows actually covered by the range are ever read from disk.
+
+@dataclass
+class Segment:
+    """One byte range of the produced archive.
+
+    ``kind == "bytes"`` holds a literal header/padding buffer.  ``kind ==
+    "blob"`` references ``size`` bytes of a :class:`Blob` starting at blob
+    offset ``blob_offset``.
+    """
+
+    kind: str
+    offset: int  # absolute offset inside the produced tar
+    size: int
+    data: Optional[bytes] = None
+    blob: Optional[Blob] = None
+    blob_offset: int = 0
+
+    def fingerprint_lines(self) -> List[str]:
+        if self.kind == "bytes":
+            digest = hashlib.sha256(self.data or b"").hexdigest()
+            return [f"bytes:{self.offset}:{self.size}:{digest}"]
+        return [
+            f"blob:{self.offset}:{self.size}:"
+            f"{self.blob_offset}:{self.blob.stable_id() if self.blob else ''}"
+        ]
+
+
+@dataclass
+class TarPlan:
+    """Immutable render plan for one (model, target, layout) export."""
+
+    segments: List[Segment]
+    total_size: int
+    stats: dict
+    target: str
+    layout: str
+    etag: str
+
+    def fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(self.target.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(self.layout.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(self.total_size).encode("ascii"))
+        h.update(b"\x00")
+        for seg in self.segments:
+            for line in seg.fingerprint_lines():
+                h.update(line.encode("utf-8"))
+                h.update(b"\n")
+        return h.hexdigest()
+
+    def iter_range(self, start: int, end_exclusive: int) -> Iterator[bytes]:
+        """Yield the archive bytes of ``[start, end_exclusive)``.
+
+        Byte segments are sliced in memory; blob segments only read the
+        intersecting window out of their source file.
+        """
+        if start < 0:
+            start = 0
+        if end_exclusive > self.total_size:
+            end_exclusive = self.total_size
+        if start >= end_exclusive:
+            return
+        for seg in self.segments:
+            seg_end = seg.offset + seg.size
+            if seg_end <= start:
+                continue
+            if seg.offset >= end_exclusive:
+                break
+            win_start = max(start, seg.offset) - seg.offset
+            win_end = min(end_exclusive, seg_end) - seg.offset
+            if win_start >= win_end:
+                continue
+            if seg.kind == "bytes":
+                yield (seg.data or b"")[win_start:win_end]
+            else:
+                assert seg.blob is not None
+                # Keep reads bounded even when a blob is larger than the
+                # window (a single tar member can span many response chunks).
+                pos = win_start
+                while pos < win_end:
+                    nxt = min(pos + 1024 * 1024, win_end)
+                    yield seg.blob.read_range(
+                        seg.blob_offset + pos, seg.blob_offset + nxt
+                    )
+                    pos = nxt
+
+    def read_all(self) -> Iterator[bytes]:
+        yield from self.iter_range(0, self.total_size)
+
+
+def _header_segment(ti: tarfile.TarInfo) -> Segment:
+    """Render exactly the header block(s) tarfile would write for ``ti``."""
+    buf = ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape")
+    return Segment(kind="bytes", offset=-1, size=len(buf), data=buf)
+
+
+def _pad_segment(size: int) -> Segment:
+    blocks, remainder = divmod(size, tarfile.BLOCKSIZE)
+    pad = (tarfile.BLOCKSIZE - remainder) if remainder else 0
+    return Segment(
+        kind="bytes",
+        offset=-1,
+        size=pad,
+        data=(tarfile.NUL * pad) if pad else b"",
+    )
+
+
 def _select_primaries(
     model: MergedLayers, file_paths: Sequence[str]
 ) -> Dict[int, str]:
@@ -716,15 +875,16 @@ def resolve_target(model: MergedLayers, directory: Optional[str]) -> str:
     return target
 
 
-def write_directory_tar(
+def build_tar_plan(
     model: MergedLayers,
     directory: Optional[str],
-    output: BinaryIO,
     layout: str = LAYOUT_BASENAME,
-) -> dict:
-    """Write the visible contents of ``directory`` as a tar stream.
+) -> TarPlan:
+    """Plan every byte of the exported tar without materialising it.
 
-    Returns a small stats dict.
+    The plan is byte-identical to what :func:`write_directory_tar` streamed
+    historically (PAX format, two trailing zero blocks, record-size padding),
+    but the archive is never assembled on disk or in memory.
     """
     target = resolve_target(model, directory)
     layout = parse_layout(layout)
@@ -751,106 +911,149 @@ def write_directory_tar(
     primary = _select_primaries(model, file_paths)
     arc_primary = {nid: arc[p] for nid, p in primary.items()}
 
+    raw_segments: List[Segment] = []
     written = 0
     hardlinks = 0
     inlined = 0
 
-    with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        # 1) directories first (stable extraction)
-        for p in paths:
-            entry = model.entries[p]
-            if entry.kind != "dir":
+    def add_bytes(buf: bytes) -> None:
+        if not buf:
+            return
+        raw_segments.append(
+            Segment(kind="bytes", offset=-1, size=len(buf), data=buf)
+        )
+
+    def add_blob(blob: Blob) -> None:
+        raw_segments.append(
+            Segment(
+                kind="blob",
+                offset=-1,
+                size=blob.size,
+                blob=blob,
+            )
+        )
+        pad = _pad_segment(blob.size)
+        if pad.size:
+            add_bytes(pad.data)
+
+    def add_member(ti: tarfile.TarInfo, blob: Optional[Blob] = None) -> None:
+        add_bytes(_header_segment(ti).data or b"")
+        if blob is not None and ti.size:
+            add_blob(blob)
+
+    # 1) directories first (stable extraction)
+    for p in paths:
+        entry = model.entries[p]
+        if entry.kind != "dir":
+            continue
+        name = arc[p]
+        if name in ("", None):
+            continue
+        ti = _tarinfo_from_entry(name, entry)
+        ti.type = tarfile.DIRTYPE
+        ti.mode = entry.mode or DEFAULT_DIR_MODE
+        add_member(ti)
+        written += 1
+
+    # 2) byte-carrying regular files, symlinks and special nodes
+    deferred_hardlinks: List[Tuple[str, Entry, str, str]] = []
+
+    for p in paths:
+        entry = model.entries[p]
+        name = arc[p]
+        if not name or name == ".":
+            # '.' root is emitted as directory above; skip same name here.
+            if name == "." and entry.kind == "dir":
                 continue
-            name = arc[p]
-            if name in ("", None):
-                continue
-            ti = _tarinfo_from_entry(name, entry)
-            ti.type = tarfile.DIRTYPE
-            ti.mode = entry.mode or DEFAULT_DIR_MODE
-            tar.addfile(ti)
-            written += 1
 
-        # 2) byte-carrying regular files, symlinks and special nodes
-        deferred_hardlinks: List[Tuple[str, Entry, str, str]] = []
-
-        for p in paths:
-            entry = model.entries[p]
-            name = arc[p]
-            if not name or name == ".":
-                # '.' root is emitted as directory above; skip same name here.
-                if name == "." and entry.kind == "dir":
-                    continue
-
-            if entry.kind == "file" and entry.node is not None:
-                nid = entry.node.id
-                if primary.get(nid) == p:
-                    node = entry.node
-                    ti = _tarinfo_from_entry(name, entry)
-                    ti.type = tarfile.REGTYPE
-                    ti.size = node.size
-                    # Prefer the Node's original metadata for the inode.
-                    ti.mode = node.mode or ti.mode
-                    ti.mtime = node.mtime or ti.mtime
-                    ti.uid = node.uid
-                    ti.gid = node.gid
-                    ti.uname = node.uname
-                    ti.gname = node.gname
-                    tar.addfile(ti, node.blob.open_reader())
-                    inlined += 1
-                    written += 1
-                else:
-                    target_arc = arc_primary[nid]
-                    deferred_hardlinks.append((name, entry, target_arc, p))
-                continue
-
-            if entry.kind == "hardlink-pending":
-                # No resolvable target and no bytes available anywhere.
-                raw = normalize_path(entry.target)
-                link_arc = arc.get(raw, entry.target or "")
+        if entry.kind == "file" and entry.node is not None:
+            nid = entry.node.id
+            if primary.get(nid) == p:
+                node = entry.node
                 ti = _tarinfo_from_entry(name, entry)
-                ti.type = tarfile.LNKTYPE
-                ti.linkname = link_arc or ""
-                ti.size = 0
-                deferred_hardlinks.append((name, entry, ti.linkname, p))
-                continue
-
-            if entry.kind == "symlink":
-                ti = _tarinfo_from_entry(name, entry)
-                ti.type = tarfile.SYMTYPE
-                ti.linkname = entry.target or ""
-                tar.addfile(ti)
+                ti.type = tarfile.REGTYPE
+                ti.size = node.size
+                # Prefer the Node's original metadata for the inode.
+                ti.mode = node.mode or ti.mode
+                ti.mtime = node.mtime or ti.mtime
+                ti.uid = node.uid
+                ti.gid = node.gid
+                ti.uname = node.uname
+                ti.gname = node.gname
+                add_member(ti, node.blob)
+                inlined += 1
                 written += 1
-                continue
+            else:
+                target_arc = arc_primary[nid]
+                deferred_hardlinks.append((name, entry, target_arc, p))
+            continue
 
-            if entry.kind in ("char", "block"):
-                ti = _tarinfo_from_entry(name, entry)
-                ti.type = tarfile.CHRTYPE if entry.kind == "char" else tarfile.BLKTYPE
-                ti.devmajor = entry.devmajor
-                ti.devminor = entry.devminor
-                tar.addfile(ti)
-                written += 1
-                continue
-
-            if entry.kind == "fifo":
-                ti = _tarinfo_from_entry(name, entry)
-                ti.type = tarfile.FIFOTYPE
-                tar.addfile(ti)
-                written += 1
-                continue
-
-        # 3) hard link members after every byte-carrying primary
-        for name, entry, target_arc, _p in sorted(
-            deferred_hardlinks, key=lambda x: x[0]
-        ):
+        if entry.kind == "hardlink-pending":
+            # No resolvable target and no bytes available anywhere.
+            raw = normalize_path(entry.target)
+            link_arc = arc.get(raw, entry.target or "")
             ti = _tarinfo_from_entry(name, entry)
             ti.type = tarfile.LNKTYPE
-            ti.linkname = target_arc
+            ti.linkname = link_arc or ""
             ti.size = 0
-            tar.addfile(ti)
-            hardlinks += 1
-            written += 1
+            deferred_hardlinks.append((name, entry, ti.linkname, p))
+            continue
 
-    return {
+        if entry.kind == "symlink":
+            ti = _tarinfo_from_entry(name, entry)
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = entry.target or ""
+            add_member(ti)
+            written += 1
+            continue
+
+        if entry.kind in ("char", "block"):
+            ti = _tarinfo_from_entry(name, entry)
+            ti.type = tarfile.CHRTYPE if entry.kind == "char" else tarfile.BLKTYPE
+            ti.devmajor = entry.devmajor
+            ti.devminor = entry.devminor
+            add_member(ti)
+            written += 1
+            continue
+
+        if entry.kind == "fifo":
+            ti = _tarinfo_from_entry(name, entry)
+            ti.type = tarfile.FIFOTYPE
+            add_member(ti)
+            written += 1
+            continue
+
+    # 3) hard link members after every byte-carrying primary
+    for name, entry, target_arc, _p in sorted(
+        deferred_hardlinks, key=lambda x: x[0]
+    ):
+        ti = _tarinfo_from_entry(name, entry)
+        ti.type = tarfile.LNKTYPE
+        ti.linkname = target_arc
+        ti.size = 0
+        add_member(ti)
+        hardlinks += 1
+        written += 1
+
+    # 4) end-of-archive: two zero blocks, then record-size padding, exactly
+    # like tarfile.TarFile.close() does.
+    payload_end = sum(seg.size for seg in raw_segments)
+    add_bytes(tarfile.NUL * (tarfile.BLOCKSIZE * 2))
+    _blocks, remainder = divmod(payload_end + tarfile.BLOCKSIZE * 2,
+                                tarfile.RECORDSIZE)
+    if remainder:
+        add_bytes(tarfile.NUL * (tarfile.RECORDSIZE - remainder))
+
+    # Assign absolute offsets.
+    segments: List[Segment] = []
+    cursor = 0
+    for seg in raw_segments:
+        seg.offset = cursor
+        segments.append(seg)
+        cursor += seg.size
+    total_size = cursor
+
+    stats = {
         "members": written,
         "hardlinks": hardlinks,
         "regular_primaries": inlined,
@@ -858,6 +1061,33 @@ def write_directory_tar(
         "target": target,
         "archive_root": arc.get(target, "."),
     }
+    plan = TarPlan(
+        segments=segments,
+        total_size=total_size,
+        stats=stats,
+        target=target,
+        layout=layout,
+        etag="",
+    )
+    plan.etag = '"' + plan.fingerprint() + '"'
+    return plan
+
+
+def write_directory_tar(
+    model: MergedLayers,
+    directory: Optional[str],
+    output: BinaryIO,
+    layout: str = LAYOUT_BASENAME,
+) -> dict:
+    """Write the visible contents of ``directory`` as a tar stream.
+
+    The output is rendered from a :class:`TarPlan` and is byte-identical to
+    the historical tarfile-based implementation.  Returns a stats dict.
+    """
+    plan = build_tar_plan(model, directory, layout)
+    for chunk in plan.read_all():
+        output.write(chunk)
+    return plan.stats
 
 
 def export_to_bytes(

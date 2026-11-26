@@ -23,10 +23,12 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request
@@ -36,6 +38,7 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     Response,
+    StreamingResponse,
 )
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -44,6 +47,8 @@ from .engine import (
     DirectoryNotFound,
     InvalidLayer,
     NotADirectory,
+    TarPlan,
+    build_tar_plan,
     default_archive_name,
     merge_layers,
     parse_layout,
@@ -214,6 +219,218 @@ def _cleanup_old_temp(max_age_seconds: int = 3600) -> None:
 @app.on_event("startup")
 def _startup() -> None:
     _cleanup_old_temp()
+
+
+# ---------------------------------------------------------------------------
+# Streaming, range-capable session downloads
+# ---------------------------------------------------------------------------
+#
+# GET /sessions/{sid}/download never materialises the exported tar on disk:
+# the layer metadata is merged into an in-memory model and the tar is rendered
+# as an ordered list of immutable segments (see app.engine.TarPlan).  A full
+# download streams those segments straight from the layer files; a resumed
+# download only reads the blob windows intersecting the requested range.
+#
+# Plans are cached per (session stack, target, layout).  The cache key embeds
+# the layer stack signature (file names, sizes and mtimes), so appending a
+# layer invalidates every plan of that session automatically.
+
+_PLAN_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[Any, TarPlan]]" = OrderedDict()
+_PLAN_CACHE_LOCK = threading.Lock()
+_PLAN_CACHE_MAX = 32
+
+
+def _stack_signature(sid: str) -> Optional[Tuple[Tuple[str, int, int], ...]]:
+    layers = _session_layers(sid)
+    if not layers:
+        return None
+    sig = []
+    for p in layers:
+        try:
+            st = p.stat()
+        except OSError:
+            return None
+        sig.append((p.name, st.st_size, int(st.st_mtime_ns)))
+    return tuple(sig)
+
+
+def _get_or_build_plan(sid: str, path: Optional[str], layout: str) -> Tuple[Any, TarPlan]:
+    """Return a cached ``(model, plan)`` or build one from the stored layers."""
+    sig = _stack_signature(sid)
+    if sig is None:
+        raise InvalidLayer("session has no uploaded layers")
+    key = (sid, sig, path or "", layout)
+    with _PLAN_CACHE_LOCK:
+        hit = _PLAN_CACHE.get(key)
+        if hit is not None:
+            _PLAN_CACHE.move_to_end(key)
+            return hit
+
+    # Build outside the lock: tar scans are IO/CPU heavy.
+    model = merge_layers([str(p) for p in _session_layers(sid)])
+    plan = build_tar_plan(model, path, layout)
+    with _PLAN_CACHE_LOCK:
+        existing = _PLAN_CACHE.get(key)
+        if existing is not None:
+            # Another request built the same plan; reuse it and drop ours.
+            model.close()
+            _PLAN_CACHE.move_to_end(key)
+            return existing
+        _PLAN_CACHE[key] = (model, plan)
+        _PLAN_CACHE.move_to_end(key)
+        while len(_PLAN_CACHE) > _PLAN_CACHE_MAX:
+            _old_key, (_old_model, _old_plan) = _PLAN_CACHE.popitem(last=False)
+            _old_model.close()
+    return model, plan
+
+
+def _invalidate_session_plans(sid: str) -> None:
+    with _PLAN_CACHE_LOCK:
+        for key in [k for k in _PLAN_CACHE if k and k[0] == sid]:
+            _model, _plan = _PLAN_CACHE.pop(key)
+            _model.close()
+
+
+def _parse_single_range(header: str, total: int) -> Optional[Tuple[int, int]]:
+    """Parse one ``bytes=start-end`` range into inclusive byte positions.
+
+    Returns ``None`` when the header is absent, unsupported (e.g. multipart
+    ranges or another unit) so the caller can answer with a full 200.
+    """
+    if not header:
+        return None
+    header = header.strip()
+    if not header.lower().startswith("bytes="):
+        return None
+    spec = header[len("bytes="):].strip()
+    if not spec or "," in spec:
+        # Only single-range resumes are promised; multipart falls back.
+        return None
+    if "-" not in spec:
+        return None
+    raw_start, raw_end = spec.split("-", 1)
+    raw_start = raw_start.strip()
+    raw_end = raw_end.strip()
+    try:
+        if raw_start == "":
+            # Suffix range: bytes=-N -> last N bytes.
+            suffix = int(raw_end)
+            if suffix <= 0:
+                return None
+            start = max(0, total - suffix)
+            end = total - 1
+        else:
+            start = int(raw_start)
+            end = int(raw_end) if raw_end else total - 1
+            if start < 0:
+                return None
+            if end >= total:
+                end = total - 1
+    except ValueError:
+        return None
+    if start > end or start >= total:
+        raise _RangeNotSatisfiable(total)
+    return start, end
+
+
+class _RangeNotSatisfiable(Exception):
+    def __init__(self, total: int):
+        self.total = total
+        super().__init__(f"range not satisfiable for size {total}")
+
+
+def _if_range_allows_resume(request: Request, etag: str) -> bool:
+    """Evaluate an ``If-Range`` precondition against the current ETag.
+
+    Only strong ETag comparison is supported.  An HTTP-date (or anything that
+    is not exactly our current ETag) makes us conservatively restart with a
+    full 200 response, which is always correct.
+    """
+    if_range = request.headers.get("if-range")
+    if if_range is None:
+        return True
+    candidate = if_range.strip()
+    if candidate.startswith("W/"):
+        return False
+    return candidate == etag
+
+
+def _stream_session_download(sid: str, request: Request) -> Response:
+    """Build the tar plan and answer 200 / 206 / 416 without a temp archive."""
+    path = _first_key(request.query_params, PATH_KEYS)
+    layout_raw = _first_key(request.query_params, LAYOUT_KEYS)
+    default_layout = os.environ.get("DEFAULT_LAYOUT", "basename")
+    layout = parse_layout(layout_raw, default=default_layout)
+
+    try:
+        _model, plan = _get_or_build_plan(sid, path, layout)
+    except DirectoryNotFound as exc:
+        return _error_response(
+            404,
+            "directory_not_found",
+            f"directory has been deleted or does not exist: {exc.path or '/'}",
+            exc.path,
+        )
+    except NotADirectory as exc:
+        return _error_response(400, "not_a_directory", str(exc), exc.path)
+    except InvalidLayer as exc:
+        return _error_response(400, "invalid_layer", str(exc), path)
+
+    total = plan.total_size
+    etag = plan.etag
+    download_name = default_archive_name(plan.stats["target"], compressed=False)
+
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Last-Modified": time.strftime(
+            "%a, %d %b %Y %H:%M:%S GMT", time.gmtime()
+        ),
+        "X-Member-Count": str(plan.stats["members"]),
+        "X-Hardlink-Count": str(plan.stats["hardlinks"]),
+        "X-Layout": plan.stats["layout"],
+        "X-Archive-Root": quote(plan.stats.get("archive_root") or "", safe=""),
+        "Content-Disposition": (
+            f'attachment; filename="directory.tar"; '
+            f"filename*=UTF-8''{quote(download_name)}"
+        ),
+    }
+
+    range_header = request.headers.get("range")
+    try:
+        byte_range = _parse_single_range(range_header or "", total)
+    except _RangeNotSatisfiable as exc:
+        headers = dict(base_headers)
+        headers["Content-Range"] = f"bytes */{exc.total}"
+        return Response(
+            status_code=416,
+            media_type="application/x-tar",
+            headers=headers,
+        )
+
+    if byte_range is None or not _if_range_allows_resume(request, etag):
+        # Full download (or failed If-Range precondition): stream the whole
+        # plan, reading each blob lazily straight from its layer tar.
+        headers = dict(base_headers)
+        headers["Content-Length"] = str(total)
+        return StreamingResponse(
+            plan.read_all(),
+            status_code=200,
+            media_type="application/x-tar",
+            headers=headers,
+        )
+
+    start, end = byte_range
+    length = end - start + 1
+    headers = dict(base_headers)
+    headers["Content-Length"] = str(length)
+    headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    return StreamingResponse(
+        plan.iter_range(start, end + 1),
+        status_code=206,
+        media_type="application/x-tar",
+        headers=headers,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +800,8 @@ async def upload_session_layers(sid: str, request: Request) -> JSONResponse:
             _save_upload(value, dest)
             added += 1
 
+    if added:
+        _invalidate_session_plans(sid)
     total = len(_session_layers(sid))
     return JSONResponse(
         {"session_id": sid, "added": added, "layers": total, "order": [p.name for p in _session_layers(sid)]}
@@ -635,11 +854,20 @@ async def _session_extract(sid: str, request: Request) -> Response:
 @app.post("/api/sessions/{sid}/extract")
 @app.get("/sessions/{sid}/extract")
 @app.get("/api/sessions/{sid}/extract")
+async def session_extract(sid: str, request: Request) -> Response:
+    return await _session_extract(sid, request)
+
+
 @app.get("/sessions/{sid}/download")
 @app.get("/api/sessions/{sid}/download")
 @app.get("/sessions/{sid}/tar")
-async def session_extract(sid: str, request: Request) -> Response:
-    return await _session_extract(sid, request)
+async def session_download(sid: str, request: Request) -> Response:
+    """Streaming, resumable tar download (200 / 206 / 416, no temp archive)."""
+    if not _valid_sid(sid) or not _session_path(sid).is_dir():
+        return _error_response(404, "session_not_found", f"unknown session: {sid}", None)
+    from fastapi.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(_stream_session_download, sid, request)
 
 
 @app.delete("/sessions/{sid}")
@@ -647,6 +875,7 @@ async def session_extract(sid: str, request: Request) -> Response:
 async def delete_session(sid: str) -> JSONResponse:
     if not _valid_sid(sid):
         return _error_response(404, "session_not_found", f"unknown session: {sid}", None)
+    _invalidate_session_plans(sid)
     sdir = _session_path(sid)
     shutil.rmtree(sdir, ignore_errors=True)
     return JSONResponse({"deleted": sid})
@@ -684,6 +913,8 @@ async def flat_upload(request: Request) -> JSONResponse:
             _save_upload(value, dest)
             added += 1
 
+    if added:
+        _invalidate_session_plans(sid)
     total = len(_session_layers(sid))
     resp = JSONResponse(
         {
@@ -722,7 +953,19 @@ async def flat_download(request: Request) -> Response:
             },
             status_code=400,
         )
-    return await _session_extract(sid, request)
+    if not _valid_sid(sid) or not _session_path(sid).is_dir():
+        return _error_response(404, "session_not_found", f"unknown session: {sid}", None)
+    # gzip cannot be range-resumed; keep the legacy temp-file path for it.
+    compressed = bool(
+        _first_key(request.query_params, COMPRESS_KEYS)
+        and str(_first_key(request.query_params, COMPRESS_KEYS)).lower()
+        in ("gz", "gzip", "tar.gz", "tgz")
+    )
+    if compressed:
+        return await _session_extract(sid, request)
+    from fastapi.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(_stream_session_download, sid, request)
 
 
 @app.api_route("/{full_path:path}", methods=["POST", "PUT"], include_in_schema=False)
